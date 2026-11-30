@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="..\MCP-FTP\MCP-FTP.csproj" Id="b4e2c1a8-7f39-4d12-9e5a-3c8f1a2b4d6e" />
+  <Project Path="MCP-FTP-Debug-Tool.csproj" Id="d9a4e7b2-5c18-4f63-8b21-9e4d7c3a1f50" />
+</Solution>

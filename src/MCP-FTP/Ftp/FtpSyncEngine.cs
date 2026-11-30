@@ -406,9 +406,8 @@ namespace MCP_FTP.Ftp
                     catch (Exception ex)
                     {
                         report.Errors.Add($"Upload '{item.RelativePath}': {ex.Message}");
-                        // Preserve prior snapshot entry (if any) so next sync retries the failed upload
-                        if (existingSnapshot.TryGetValue(item.RelativePath, out LocalFileSnap oldSnap))
-                            nextSnapshot[item.RelativePath] = oldSnap;
+                        // Omit failed upload from nextSnapshot so next sync always retries it
+                        // and does not seed missing remote parent directories from stale entries.
                     }
                 }
 

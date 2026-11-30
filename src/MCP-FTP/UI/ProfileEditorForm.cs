@@ -254,7 +254,24 @@ namespace MCP_FTP.UI
                 if (string.IsNullOrWhiteSpace(cfg.Host))
                     throw new ArgumentException("FTP Host is required.");
 
+                bool resetSnapshot = !_isEditMode;
+                if (_isEditMode && ProfileStore.Exists(cfg.ProfileName))
+                {
+                    var prevCfg = ProfileStore.Load(cfg.ProfileName);
+                    bool folderChanged = !string.Equals(prevCfg.LocalFolder ?? "", cfg.LocalFolder ?? "", StringComparison.OrdinalIgnoreCase)
+                        || !string.Equals(prevCfg.RemoteFolder ?? "/", cfg.RemoteFolder ?? "/", StringComparison.Ordinal);
+                    if (folderChanged)
+                        resetSnapshot = true;
+                }
+
                 ProfileStore.Save(cfg, _txtExcludes.Text);
+                if (resetSnapshot)
+                {
+                    string snapPath = ProfileStore.GetSnapshotPath(cfg.ProfileName);
+                    if (System.IO.File.Exists(snapPath))
+                        System.IO.File.Delete(snapPath);
+                }
+
                 SavedProfileName = cfg.ProfileName;
                 DialogResult = DialogResult.OK;
                 Close();

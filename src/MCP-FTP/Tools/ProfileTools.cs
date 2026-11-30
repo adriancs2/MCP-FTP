@@ -104,9 +104,9 @@ namespace MCP_FTP.Tools
 
             ProfileStore.Save(cfg, draft.Excludes);
 
-            // Clear any stale snapshot if overwriting an existing profile
+            // Always clear any leftover/orphan snapshot when creating a profile
             string snapPath = ProfileStore.GetSnapshotPath(safeName);
-            if (overwrite && File.Exists(snapPath))
+            if (File.Exists(snapPath))
                 File.Delete(snapPath);
 
             return BuildSavedSummary(safeName, "headless", effectiveSecurity);

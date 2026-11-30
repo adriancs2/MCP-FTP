@@ -98,37 +98,20 @@ namespace MCP_FTP.Ftp
             var results = new List<RemoteFileInfo>();
             string normDir = (relativeDir ?? "").Replace('\\', '/').Trim('/');
 
-            try
+            // Note: .NET Framework FtpWebRequest does not allow "MLSD" in req.Method (throws ArgumentException),
+            // so use standard LIST (ListDirectoryDetails) directly without first-chance exceptions.
+            var req = CreateRequest(normDir, WebRequestMethods.Ftp.ListDirectoryDetails, true);
+            using (var resp = (FtpWebResponse)req.GetResponse())
+            using (var reader = new StreamReader(resp.GetResponseStream()))
             {
-                var req = CreateRequest(normDir, "MLSD", true);
-                using (var resp = (FtpWebResponse)req.GetResponse())
-                using (var reader = new StreamReader(resp.GetResponseStream()))
+                string line;
+                while ((line = reader.ReadLine()) != null)
                 {
-                    string line;
-                    while ((line = reader.ReadLine()) != null)
-                    {
-                        var item = ParseMlsdLine(line, normDir);
-                        if (item != null) results.Add(item);
-                    }
+                    var item = ParseUnixListLine(line, normDir);
+                    if (item != null) results.Add(item);
                 }
-                return results;
             }
-            catch (Exception)
-            {
-                // Fallback to LIST if server or .NET FtpWebRequest doesn't support MLSD
-                var req = CreateRequest(normDir, WebRequestMethods.Ftp.ListDirectoryDetails, true);
-                using (var resp = (FtpWebResponse)req.GetResponse())
-                using (var reader = new StreamReader(resp.GetResponseStream()))
-                {
-                    string line;
-                    while ((line = reader.ReadLine()) != null)
-                    {
-                        var item = ParseUnixListLine(line, normDir);
-                        if (item != null) results.Add(item);
-                    }
-                }
-                return results;
-            }
+            return results;
         }
 
         public Dictionary<string, RemoteFileInfo> ListAllFilesRecursive(string startDir = "", ExcludeMatcher matcher = null)
@@ -234,14 +217,30 @@ namespace MCP_FTP.Ftp
                 }
                 catch (WebException ex)
                 {
-                    // 550 = directory already exists
+                    // 550 = directory already exists on most FTP servers (Pure-FTPd, ProFTPD, vsftpd, IIS)
                     if (ex.Response is FtpWebResponse ftpResp && ftpResp.StatusCode == FtpStatusCode.ActionNotTakenFileUnavailable)
                     {
                         // Ignore already exists
                     }
+                    else
+                    {
+                        throw;
+                    }
                 }
                 _knownDirs.Add(current);
             }
+        }
+
+        private static bool IsMissingRemoteDirectoryError(WebException ex)
+        {
+            if (ex?.Response is FtpWebResponse ftpResp)
+            {
+                // 550 (ActionNotTakenFileUnavailable) on IIS/FileZilla/vsftpd,
+                // 553 (ActionNotTakenFilenameNotAllowed) on Pure-FTPd/cPanel when parent dir does not exist
+                return ftpResp.StatusCode == FtpStatusCode.ActionNotTakenFileUnavailable
+                    || ftpResp.StatusCode == FtpStatusCode.ActionNotTakenFilenameNotAllowed;
+            }
+            return false;
         }
 
         public void UploadFile(string localPath, string relativeRemotePath)
@@ -258,7 +257,7 @@ namespace MCP_FTP.Ftp
             {
                 UploadFileCore(localPath, norm);
             }
-            catch (WebException ex) when (parentDir != null && ex.Response is FtpWebResponse ftpResp && ftpResp.StatusCode == FtpStatusCode.ActionNotTakenFileUnavailable)
+            catch (WebException ex) when (parentDir != null && IsMissingRemoteDirectoryError(ex))
             {
                 // Cached parent directory was missing on server; recreate directory chain and retry once
                 ForgetDirectoryChain(parentDir);
@@ -406,10 +405,12 @@ namespace MCP_FTP.Ftp
             return new RemoteFileInfo { Path = fullRel, Size = size, ModifiedUtc = modifiedUtc, IsDir = isDir };
         }
 
-        private static RemoteFileInfo ParseUnixListLine(string line, string parentDir)
+        public static RemoteFileInfo ParseUnixListLine(string line, string parentDir)
         {
             if (string.IsNullOrWhiteSpace(line) || line.Length < 10) return null;
-            bool isDir = line[0] == 'd';
+            char entryType = line[0];
+            if (entryType != 'd' && entryType != '-') return null; // skip symlinks ('l') and "total N" lines
+            bool isDir = entryType == 'd';
             string[] parts = line.Split(new[] { ' ' }, 9, StringSplitOptions.RemoveEmptyEntries);
             if (parts.Length < 9) return null;
 
