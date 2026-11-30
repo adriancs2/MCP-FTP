@@ -78,6 +78,23 @@ namespace MCP_FTP.Ftp
             return "/" + path.Replace('\\', '/').Trim('/');
         }
 
+        /// <summary>
+        /// Normalizes a path relative to remote_folder and rejects "." / ".." segments,
+        /// which the ftp:// URI would otherwise resolve outside remote_folder.
+        /// </summary>
+        public static string NormalizeRelativePath(string relativePath)
+        {
+            string rel = (relativePath ?? "").Replace('\\', '/').Trim('/');
+            if (rel.Length == 0) return rel;
+            foreach (string seg in rel.Split('/'))
+            {
+                string s = seg.Trim();
+                if (s == "." || s == "..")
+                    throw new ArgumentException($"Invalid remote path '{relativePath}': '.' and '..' segments are not allowed.");
+            }
+            return rel;
+        }
+
         private string BuildUri(string relativePath, bool isDir = false, string rawAbsolutePath = null)
         {
             string fullPath;
@@ -87,7 +104,7 @@ namespace MCP_FTP.Ftp
             }
             else
             {
-                string rel = (relativePath ?? "").Replace('\\', '/').Trim('/');
+                string rel = NormalizeRelativePath(relativePath);
                 fullPath = _baseRemotePath;
                 if (!string.IsNullOrEmpty(rel))
                     fullPath += "/" + rel;
@@ -383,6 +400,38 @@ namespace MCP_FTP.Ftp
             {
                 _ = resp.StatusCode;
             }
+        }
+
+        /// <summary>
+        /// Removes a remote directory with RMD. The server refuses non-empty directories,
+        /// so this can never delete files. Returns false if the directory is not empty or missing (550).
+        /// </summary>
+        public bool TryRemoveEmptyDirectory(string relativeRemoteDir, out string failureMessage)
+        {
+            failureMessage = null;
+            string norm = NormalizeRelativePath(relativeRemoteDir);
+            if (string.IsNullOrEmpty(norm))
+                throw new ArgumentException("Refusing to remove the remote_folder root.");
+
+            try
+            {
+                var req = CreateRequest(norm, WebRequestMethods.Ftp.RemoveDirectory, false);
+                using (var resp = (FtpWebResponse)req.GetResponse()) { _ = resp.StatusCode; }
+                ForgetDirectoryChainFrom(norm);
+                return true;
+            }
+            catch (WebException ex) when (ex.Response is FtpWebResponse ftpResp && ftpResp.StatusCode == FtpStatusCode.ActionNotTakenFileUnavailable)
+            {
+                failureMessage = ex.Message;
+                return false;
+            }
+        }
+
+        private void ForgetDirectoryChainFrom(string relativeDir)
+        {
+            // Forget this directory and any cached descendants (parents still exist)
+            _knownDirs.RemoveWhere(d => d.Equals(relativeDir, StringComparison.OrdinalIgnoreCase)
+                || d.StartsWith(relativeDir + "/", StringComparison.OrdinalIgnoreCase));
         }
 
         public bool TryGetFileSize(string relativeRemotePath, out long size)

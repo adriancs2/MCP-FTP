@@ -52,7 +52,18 @@ namespace MCP_FTP
                         string profileName = args[1];
                         bool forceAll = args.Skip(2).Any(a => a.Equals("--force", StringComparison.OrdinalIgnoreCase));
                         bool verifyRemote = args.Skip(2).Any(a => a.Equals("--verify", StringComparison.OrdinalIgnoreCase));
-                        var report = FtpSyncEngine.SyncProfile(profileName, forceAll, verifyRemote);
+                        bool prune = args.Skip(2).Any(a => a.Equals("--prune", StringComparison.OrdinalIgnoreCase));
+                        var report = FtpSyncEngine.SyncProfile(profileName, forceAll, verifyRemote, prune);
+                        Console.WriteLine(JsonConvert.SerializeObject(report, Formatting.Indented));
+                        return report.Errors.Count == 0 ? 0 : 1;
+                    }
+
+                    if (cmd == "--delete-dirs")
+                    {
+                        if (args.Length < 3)
+                            throw new ArgumentException("Usage: mcp-ftp.exe --delete-dirs <profile> <dir1> [dir2 ...]");
+
+                        var report = FtpSyncEngine.DeleteRemoteDirs(args[1], args.Skip(2));
                         Console.WriteLine(JsonConvert.SerializeObject(report, Formatting.Indented));
                         return report.Errors.Count == 0 ? 0 : 1;
                     }
@@ -139,7 +150,8 @@ namespace MCP_FTP
             Console.WriteLine("  mcp-ftp.exe --ui [profile]                       Open WinForms profile creator/editor");
             Console.WriteLine("  mcp-ftp.exe --create-profile [options]           Create profile (UI or --show-ui false)");
             Console.WriteLine("  mcp-ftp.exe --edit-profile <profile> [options]   Edit profile (UI or --show-ui false)");
-            Console.WriteLine("  mcp-ftp.exe --sync <profile> [--force] [--verify] Sync local folder to FTP");
+            Console.WriteLine("  mcp-ftp.exe --sync <profile> [--force] [--verify] [--prune]  Sync local folder to FTP");
+            Console.WriteLine("  mcp-ftp.exe --delete-dirs <profile> <d1> [d2 ...] Remove empty remote folders");
             Console.WriteLine("  mcp-ftp.exe --list-remote <profile> [--all]      List remote files recursively");
             Console.WriteLine("  mcp-ftp.exe --read-remote <profile> <path> [n]   Read remote UTF-8 file (optional tail lines)");
             Console.WriteLine("  mcp-ftp.exe --download <profile> <f1> [f2 ...]   Download specific remote files");

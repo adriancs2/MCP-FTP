@@ -208,6 +208,12 @@ namespace MCP_FTP.Ftp
         [JsonProperty("deleted")]
         public List<string> Deleted { get; set; } = new List<string>();
 
+        [JsonProperty("deleted_dirs")]
+        public List<string> DeletedDirs { get; set; } = new List<string>();
+
+        [JsonProperty("kept_non_empty_dirs", NullValueHandling = NullValueHandling.Ignore)]
+        public List<string> KeptNonEmptyDirs { get; set; }
+
         [JsonProperty("delete_file_consumed")]
         public bool DeleteFileConsumed { get; set; }
 

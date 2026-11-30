@@ -34,14 +34,16 @@ namespace MCP_FTP.Tools
         public ToolParamList Params => new ToolParamList()
             .String("profile", "Profile name.", required: true)
             .Bool("force_all", "If true, upload all non-excluded local files regardless of snapshot or remote timestamp.", required: false, defaultValue: false)
-            .Bool("verify_remote", "If true, scan the remote FTP server via MLSD instead of trusting the local snapshot (useful if files were modified directly on the server).", required: false, defaultValue: false);
+            .Bool("verify_remote", "If true, scan the remote FTP server via MLSD instead of trusting the local snapshot (useful if files were modified directly on the server).", required: false, defaultValue: false)
+            .Bool("prune_empty_dirs", "If true, after syncing remove remote folders whose files were deleted (locally or via delete-file.txt), when the folder no longer exists locally, is not excluded, and is empty on the server. Never deletes files.", required: false, defaultValue: false);
 
         public ToolResult Execute(JObject args)
         {
             string profile = args.Value<string>("profile");
             bool forceAll = args.Value<bool?>("force_all") ?? false;
             bool verifyRemote = args.Value<bool?>("verify_remote") ?? false;
-            var report = FtpSyncEngine.SyncProfile(profile, forceAll, verifyRemote);
+            bool prune = args.Value<bool?>("prune_empty_dirs") ?? false;
+            var report = FtpSyncEngine.SyncProfile(profile, forceAll, verifyRemote, prune);
             return ToolResult.Success(JsonConvert.SerializeObject(report, Formatting.Indented));
         }
     }
@@ -95,6 +97,27 @@ namespace MCP_FTP.Tools
 
             List<string> files = arr.Select(t => t.Value<string>()).Where(s => !string.IsNullOrWhiteSpace(s)).ToList();
             var report = FtpSyncEngine.DeleteRemoteFiles(profile, files);
+            return ToolResult.Success(JsonConvert.SerializeObject(report, Formatting.Indented));
+        }
+    }
+
+    public class DeleteRemoteDirsTool : ITool
+    {
+        public string Name => "ftp_delete_remote_dirs";
+        public string Description => "Remove one or more EMPTY remote folders (FTP RMD). The server refuses non-empty folders, so files are never deleted; refused folders are listed in kept_non_empty_dirs. Nested folders are removed deepest-first, so passing ['a/b', 'a'] removes both when empty. Delete the files first (ftp_delete_remote_files) to clear a folder.";
+        public ToolParamList Params => new ToolParamList()
+            .String("profile", "Profile name.", required: true)
+            .Array("dirs", "Relative remote folder paths to remove (relative to remote_folder; '..' and the root are rejected).", required: true, itemsType: "string");
+
+        public ToolResult Execute(JObject args)
+        {
+            string profile = args.Value<string>("profile");
+            var arr = args["dirs"] as JArray;
+            if (arr == null || arr.Count == 0)
+                throw new ArgumentException("dirs array is required and must not be empty.");
+
+            List<string> dirs = arr.Select(t => t.Value<string>()).Where(s => !string.IsNullOrWhiteSpace(s)).ToList();
+            var report = FtpSyncEngine.DeleteRemoteDirs(profile, dirs);
             return ToolResult.Success(JsonConvert.SerializeObject(report, Formatting.Indented));
         }
     }

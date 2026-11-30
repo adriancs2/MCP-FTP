@@ -386,6 +386,99 @@ namespace MCP_FTP.Ftp
             return report;
         }
 
+        /// <summary>
+        /// Removes empty remote directories with RMD. Non-empty directories are refused by the
+        /// server and reported in kept_non_empty_dirs, so no file can ever be deleted by this call.
+        /// Children are removed before parents, so a list of nested empty folders is fully removed.
+        /// </summary>
+        public static SyncReport DeleteRemoteDirs(string profileName, IEnumerable<string> relativeDirs)
+        {
+            var sw = Stopwatch.StartNew();
+            var cfg = ProfileStore.Load(profileName);
+            var client = new FtpClientEx(cfg);
+            var report = new SyncReport
+            {
+                Profile = cfg.ProfileName,
+                SyncMode = "delete_dirs",
+                SecurityUsed = client.EffectiveSecurityMode,
+                KeptNonEmptyDirs = new List<string>()
+            };
+
+            var dirs = new List<string>();
+            foreach (string raw in relativeDirs ?? Enumerable.Empty<string>())
+            {
+                string norm;
+                try { norm = FtpClientEx.NormalizeRelativePath(raw); }
+                catch (ArgumentException ex) { report.Errors.Add(ex.Message); continue; }
+                if (string.IsNullOrEmpty(norm))
+                {
+                    report.Errors.Add("Refusing to remove the remote_folder root.");
+                    continue;
+                }
+                if (!dirs.Contains(norm, StringComparer.OrdinalIgnoreCase))
+                    dirs.Add(norm);
+            }
+
+            foreach (string dir in dirs.OrderByDescending(d => d.Count(c => c == '/')).ThenBy(d => d, StringComparer.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    if (client.TryRemoveEmptyDirectory(dir, out string why))
+                        report.DeletedDirs.Add(dir);
+                    else
+                        report.KeptNonEmptyDirs.Add($"{dir} ({why})");
+                }
+                catch (Exception ex)
+                {
+                    report.Errors.Add($"Remove dir '{dir}': {ex.Message}");
+                }
+            }
+
+            sw.Stop();
+            report.DurationMs = sw.ElapsedMilliseconds;
+            return report;
+        }
+
+        /// <summary>
+        /// After a sync, removes remote folders that held files which are gone from the snapshot
+        /// (deleted locally or via delete-file.txt), when the folder no longer exists locally and is not excluded.
+        /// Uses RMD only, so folders still holding files on the server are left untouched.
+        /// </summary>
+        private static void PruneEmptyRemoteDirs(FtpClientEx client, string rootFull, ExcludeMatcher matcher,
+            IEnumerable<string> goneFilePaths, SyncReport report)
+        {
+            var candidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string raw in goneFilePaths)
+            {
+                string norm = (raw ?? "").Replace('\\', '/').Trim('/');
+                int slash = norm.LastIndexOf('/');
+                while (slash > 0)
+                {
+                    norm = norm.Substring(0, slash);
+                    candidates.Add(norm);
+                    slash = norm.LastIndexOf('/');
+                }
+            }
+
+            foreach (string dir in candidates.OrderByDescending(d => d.Count(c => c == '/')).ThenBy(d => d, StringComparer.OrdinalIgnoreCase))
+            {
+                if (matcher != null && matcher.IsExcluded(dir, isDirectory: true))
+                    continue;
+                if (Directory.Exists(Path.Combine(rootFull, dir.Replace('/', Path.DirectorySeparatorChar))))
+                    continue;
+
+                try
+                {
+                    if (client.TryRemoveEmptyDirectory(dir, out _))
+                        report.DeletedDirs.Add(dir);
+                }
+                catch (Exception ex)
+                {
+                    report.Errors.Add($"Prune dir '{dir}': {ex.Message}");
+                }
+            }
+        }
+
         private struct LocalWorkFile
         {
             public string FullPath;
@@ -458,7 +551,7 @@ namespace MCP_FTP.Ftp
             return remote.ModifiedUtc >= localFi.LastWriteTimeUtc.AddSeconds(-2);
         }
 
-        public static SyncReport SyncProfile(string profileName, bool forceUploadAll = false, bool verifyRemote = false)
+        public static SyncReport SyncProfile(string profileName, bool forceUploadAll = false, bool verifyRemote = false, bool pruneEmptyDirs = false)
         {
             var sw = Stopwatch.StartNew();
             var cfg = ProfileStore.Load(profileName);
@@ -517,7 +610,8 @@ namespace MCP_FTP.Ftp
                 }
 
                 // Instant exit without opening any FTP connection if nothing changed and no delete-file.txt
-                if (pendingUploads.Count == 0 && !hasDeleteFile)
+                bool hasGoneFiles = existingSnapshot.Keys.Any(k => !nextSnapshot.ContainsKey(k));
+                if (pendingUploads.Count == 0 && !hasDeleteFile && !(pruneEmptyDirs && hasGoneFiles))
                 {
                     if (nextSnapshot.Count != existingSnapshot.Count)
                         ProfileStore.SaveSnapshot(cfg.ProfileName, nextSnapshot);
@@ -550,6 +644,12 @@ namespace MCP_FTP.Ftp
                 if (hasDeleteFile)
                 {
                     ConsumeDeleteFile(fastClient, deleteFilePath, nextSnapshot, report);
+                }
+
+                if (pruneEmptyDirs)
+                {
+                    var gone = existingSnapshot.Keys.Where(k => !nextSnapshot.ContainsKey(k)).Concat(report.Deleted);
+                    PruneEmptyRemoteDirs(fastClient, rootFull, matcher, gone, report);
                 }
 
                 ProfileStore.SaveSnapshot(cfg.ProfileName, nextSnapshot);
@@ -597,6 +697,13 @@ namespace MCP_FTP.Ftp
                 ConsumeDeleteFile(client, deleteFilePath, nextSnapshot, report);
             }
 
+            if (pruneEmptyDirs)
+            {
+                var gone = (existingSnapshot?.Keys ?? Enumerable.Empty<string>())
+                    .Where(k => !nextSnapshot.ContainsKey(k)).Concat(report.Deleted);
+                PruneEmptyRemoteDirs(client, rootFull, matcher, gone, report);
+            }
+
             ProfileStore.SaveSnapshot(cfg.ProfileName, nextSnapshot);
             sw.Stop();
             report.DurationMs = sw.ElapsedMilliseconds;
@@ -624,6 +731,11 @@ namespace MCP_FTP.Ftp
                     // 550 = file already absent on server; record notice and evict from snapshot, do not retry forever
                     report.Errors.Add($"Delete '{rel}': {wex.Message}");
                     snapshot?.Remove(rel);
+                }
+                catch (ArgumentException aex)
+                {
+                    // Invalid path (e.g. contains '..'): permanent error, drop the line instead of retrying forever
+                    report.Errors.Add($"Delete '{rel}': {aex.Message}");
                 }
                 catch (Exception ex)
                 {
