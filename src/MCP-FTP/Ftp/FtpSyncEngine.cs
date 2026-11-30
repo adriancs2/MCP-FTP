@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Text;
 
 namespace MCP_FTP.Ftp
@@ -16,7 +17,7 @@ namespace MCP_FTP.Ftp
             ExcludeMatcher matcher = includeExcluded
                 ? null
                 : new ExcludeMatcher(ProfileStore.ReadExcludeText(cfg.ProfileName), cfg.LocalFolder);
-            var map = client.ListAllFilesRecursive(subPath ?? "", matcher);
+            var map = client.ListAllFilesRecursive(subPath ?? "", matcher, allowMissingStartDir: false);
             return map.Values.OrderBy(f => f.Path, StringComparer.OrdinalIgnoreCase).ToList();
         }
 
@@ -29,19 +30,34 @@ namespace MCP_FTP.Ftp
             if (string.IsNullOrEmpty(norm))
                 throw new ArgumentException("Remote file path is required.");
 
-            // If tailLines > 0, allow reading up to 4 MB (unless caller passed a larger maxBytes) so we get the real tail of PHP error_log files
+            // If tailLines > 0, stream up to 4 MB (or larger maxBytes) from the END of large files via FTP SIZE + REST offset
             int fetchCap = maxBytes > 0 ? maxBytes : 262144;
             if (tailLines > 0 && fetchCap < 4 * 1024 * 1024)
                 fetchCap = 4 * 1024 * 1024;
 
-            byte[] raw = client.DownloadBytes(norm, fetchCap, out bool byteTruncated);
-            string text = DecodeUtf8Text(raw);
-            bool lineTruncated = false;
+            long startOffset = 0;
+            bool offsetSeekUsed = false;
+            if (tailLines > 0 && client.TryGetFileSize(norm, out long remoteSize) && remoteSize > fetchCap)
+            {
+                startOffset = remoteSize - fetchCap;
+                offsetSeekUsed = true;
+            }
+
+            byte[] raw = client.DownloadBytes(norm, fetchCap, out bool byteTruncated, startOffset);
+            string text = DecodeUtf8Text(raw, startedMidStream: offsetSeekUsed);
+            bool lineTruncated = offsetSeekUsed;
+
+            if (offsetSeekUsed && !string.IsNullOrEmpty(text))
+            {
+                // Drop partial first line when seeking into the middle of a large log file
+                int firstNl = text.IndexOf('\n');
+                if (firstNl >= 0 && firstNl + 1 < text.Length)
+                    text = text.Substring(firstNl + 1);
+            }
 
             if (tailLines > 0 && !string.IsNullOrEmpty(text))
             {
                 string[] lines = text.Replace("\r\n", "\n").Split('\n');
-                // Drop trailing empty element after final newline when counting lines
                 int effectiveCount = lines.Length;
                 bool endsWithNewline = effectiveCount > 0 && lines[effectiveCount - 1].Length == 0;
                 int logicalLines = endsWithNewline ? effectiveCount - 1 : effectiveCount;
@@ -56,16 +72,9 @@ namespace MCP_FTP.Ftp
 
             if (maxBytes > 0 && Encoding.UTF8.GetByteCount(text) > maxBytes)
             {
-                byte[] utf8Bytes = Encoding.UTF8.GetBytes(text);
-                if (tailLines > 0)
-                {
-                    // Keep the latest bytes from the end
-                    text = Encoding.UTF8.GetString(utf8Bytes, utf8Bytes.Length - maxBytes, maxBytes);
-                }
-                else
-                {
-                    text = Encoding.UTF8.GetString(utf8Bytes, 0, maxBytes);
-                }
+                text = tailLines > 0
+                    ? TruncateUtf8FromEnd(text, maxBytes)
+                    : TruncateUtf8FromStart(text, maxBytes);
                 byteTruncated = true;
             }
 
@@ -80,6 +89,40 @@ namespace MCP_FTP.Ftp
                 duration_ms = sw.ElapsedMilliseconds,
                 content = text
             };
+        }
+
+        public static string TruncateUtf8FromStart(string text, int maxBytes)
+        {
+            if (string.IsNullOrEmpty(text) || maxBytes <= 0)
+                return "";
+
+            byte[] b = Encoding.UTF8.GetBytes(text);
+            if (b.Length <= maxBytes)
+                return text;
+
+            int len = maxBytes;
+            // If b[len] is a UTF-8 continuation byte (10xxxxxx), walk back to the leading byte so we never split a multi-byte char
+            while (len > 0 && (b[len] & 0xC0) == 0x80)
+                len--;
+
+            return len > 0 ? Encoding.UTF8.GetString(b, 0, len) : "";
+        }
+
+        public static string TruncateUtf8FromEnd(string text, int maxBytes)
+        {
+            if (string.IsNullOrEmpty(text) || maxBytes <= 0)
+                return "";
+
+            byte[] b = Encoding.UTF8.GetBytes(text);
+            if (b.Length <= maxBytes)
+                return text;
+
+            int start = b.Length - maxBytes;
+            // Advance past any orphaned UTF-8 continuation bytes (10xxxxxx) at the cut point
+            while (start < b.Length && (b[start] & 0xC0) == 0x80)
+                start++;
+
+            return start < b.Length ? Encoding.UTF8.GetString(b, start, b.Length - start) : "";
         }
 
         public static object DownloadRemoteFiles(string profileName, IEnumerable<string> relativeRemotePaths, string customLocalDir = null, bool overwrite = true)
@@ -179,14 +222,15 @@ namespace MCP_FTP.Ftp
 
             var client = new FtpClientEx(cfg);
             int skippedRemoteDirs = 0;
-            var remoteMap = client.ListAllFilesRecursive(normSub, matcher, out skippedRemoteDirs);
+            var remoteMap = client.ListAllFilesRecursive(normSub, matcher, out skippedRemoteDirs, allowMissingStartDir: false);
 
-            // If pulling into the profile's own local_folder, update (or initialize) sync_snapshot.txt
+            // If pulling the entire workspace into the profile's own local_folder, rebuild snapshot cleanly without ghost entries
             Dictionary<string, LocalFileSnap> snapshot = null;
             if (isProfileRoot)
             {
-                snapshot = ProfileStore.LoadSnapshot(cfg.ProfileName)
-                    ?? new Dictionary<string, LocalFileSnap>(StringComparer.OrdinalIgnoreCase);
+                snapshot = string.IsNullOrEmpty(normSub)
+                    ? new Dictionary<string, LocalFileSnap>(StringComparer.OrdinalIgnoreCase)
+                    : (ProfileStore.LoadSnapshot(cfg.ProfileName) ?? new Dictionary<string, LocalFileSnap>(StringComparer.OrdinalIgnoreCase));
             }
 
             var downloaded = new List<string>();
@@ -233,7 +277,7 @@ namespace MCP_FTP.Ftp
                 }
             }
 
-            if (snapshot != null)
+            if (snapshot != null && errors.Count == 0)
             {
                 ProfileStore.SaveSnapshot(cfg.ProfileName, snapshot);
             }
@@ -248,23 +292,55 @@ namespace MCP_FTP.Ftp
                 total_bytes = totalBytes,
                 skipped_existing_count = skippedExisting.Count,
                 skipped_remote_excluded_dirs = skippedRemoteDirs,
-                snapshot_updated = snapshot != null,
+                snapshot_updated = snapshot != null && errors.Count == 0,
                 downloaded,
                 errors,
                 duration_ms = sw.ElapsedMilliseconds
             };
         }
 
-        private static string DecodeUtf8Text(byte[] bytes)
+        private static string DecodeUtf8Text(byte[] bytes, bool startedMidStream = false)
         {
             if (bytes == null || bytes.Length == 0)
                 return "";
 
-            // Strip UTF-8 BOM if present
-            if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
-                return Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3);
+            int offset = 0;
+            if (!startedMidStream)
+            {
+                // Strip UTF-8 BOM if present at byte 0
+                if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+                    offset = 3;
+            }
+            else
+            {
+                // Skip leading UTF-8 continuation bytes if REST seek landed mid-codepoint
+                while (offset < bytes.Length && (bytes[offset] & 0xC0) == 0x80)
+                    offset++;
+            }
 
-            return Encoding.UTF8.GetString(bytes);
+            int count = bytes.Length - offset;
+            // Trim any trailing incomplete multi-byte sequence if DownloadBytes hit maxBytes mid-codepoint
+            if (count > 0)
+            {
+                int tail = bytes.Length - 1;
+                int cont = 0;
+                while (tail >= offset && (bytes[tail] & 0xC0) == 0x80)
+                {
+                    cont++;
+                    tail--;
+                }
+                if (tail >= offset && (bytes[tail] & 0x80) != 0)
+                {
+                    byte lead = bytes[tail];
+                    int expectedSeqLen = (lead & 0xE0) == 0xC0 ? 2
+                        : (lead & 0xF0) == 0xE0 ? 3
+                        : (lead & 0xF8) == 0xF0 ? 4 : 1;
+                    if (1 + cont < expectedSeqLen)
+                        count = tail - offset;
+                }
+            }
+
+            return count > 0 ? Encoding.UTF8.GetString(bytes, offset, count) : "";
         }
 
         public static SyncReport DeleteRemoteFiles(string profileName, IEnumerable<string> relativePaths)
@@ -310,11 +386,76 @@ namespace MCP_FTP.Ftp
             return report;
         }
 
+        private struct LocalWorkFile
+        {
+            public string FullPath;
+            public string RelativePath;
+        }
+
         private struct PendingUploadItem
         {
             public string LocalFullPath;
             public string RelativePath;
             public LocalFileSnap Snap;
+        }
+
+        private static List<LocalWorkFile> EnumerateAllowedLocalFiles(string rootFull, ExcludeMatcher matcher, out int skippedExcluded)
+        {
+            int skipped = 0;
+            var results = new List<LocalWorkFile>();
+            WalkLocalDirectory(rootFull, "", matcher, results, ref skipped);
+            skippedExcluded = skipped;
+            return results;
+        }
+
+        private static void WalkLocalDirectory(string currentFullDir, string currentRelDir, ExcludeMatcher matcher, List<LocalWorkFile> results, ref int skippedExcluded)
+        {
+            foreach (string subDir in Directory.GetDirectories(currentFullDir))
+            {
+                string name = Path.GetFileName(subDir);
+                string relDir = string.IsNullOrEmpty(currentRelDir) ? name : currentRelDir + "/" + name;
+                if (matcher != null && matcher.IsExcluded(relDir, isDirectory: true))
+                {
+                    skippedExcluded++;
+                    continue;
+                }
+                WalkLocalDirectory(subDir, relDir, matcher, results, ref skippedExcluded);
+            }
+
+            foreach (string file in Directory.GetFiles(currentFullDir))
+            {
+                string name = Path.GetFileName(file);
+                string relFile = string.IsNullOrEmpty(currentRelDir) ? name : currentRelDir + "/" + name;
+                if (matcher != null && matcher.IsExcluded(relFile, isDirectory: false))
+                {
+                    skippedExcluded++;
+                    continue;
+                }
+                results.Add(new LocalWorkFile { FullPath = file, RelativePath = relFile });
+            }
+        }
+
+        private static bool IsRemoteUpToDate(RemoteFileInfo remote, FileInfo localFi)
+        {
+            if (remote == null || remote.Size != localFi.Length || remote.ModifiedUtc == DateTime.MinValue)
+                return false;
+
+            if (remote.Precision == TimestampPrecision.MinuteOnly)
+            {
+                // Unix LIST ("MMM dd HH:mm") truncates seconds to :00, so floor local UTC to the minute
+                DateTime u = localFi.LastWriteTimeUtc;
+                var localMinuteFloor = new DateTime(u.Year, u.Month, u.Day, u.Hour, u.Minute, 0, DateTimeKind.Utc);
+                return remote.ModifiedUtc >= localMinuteFloor.AddSeconds(-2);
+            }
+
+            if (remote.Precision == TimestampPrecision.DateOnly)
+            {
+                // Unix LIST ("MMM dd yyyy" for files > 6 months old) truncates time to 00:00 local
+                DateTime localDayStartUtc = localFi.LastWriteTime.Date.ToUniversalTime();
+                return remote.ModifiedUtc >= localDayStartUtc.AddSeconds(-2);
+            }
+
+            return remote.ModifiedUtc >= localFi.LastWriteTimeUtc.AddSeconds(-2);
         }
 
         public static SyncReport SyncProfile(string profileName, bool forceUploadAll = false, bool verifyRemote = false)
@@ -343,37 +484,33 @@ namespace MCP_FTP.Ftp
             };
 
             var nextSnapshot = new Dictionary<string, LocalFileSnap>(StringComparer.OrdinalIgnoreCase);
+            int skippedExcluded;
+            var allowedFiles = EnumerateAllowedLocalFiles(rootFull, matcher, out skippedExcluded);
+            report.SkippedExcluded = skippedExcluded;
 
-            // FAST PATH: Local Snapshot Delta Detection (zero remote MLSD queries!)
+            // FAST PATH: Local Snapshot Delta Detection (zero remote queries!)
             if (useLocalSnapshot)
             {
                 var pendingUploads = new List<PendingUploadItem>();
 
-                foreach (string localFile in Directory.EnumerateFiles(rootFull, "*", SearchOption.AllDirectories))
+                foreach (var wf in allowedFiles)
                 {
-                    string rel = localFile.Substring(rootFull.Length + 1).Replace('\\', '/');
-                    if (matcher.IsExcluded(rel))
-                    {
-                        report.SkippedExcluded++;
-                        continue;
-                    }
-
-                    var fi = new FileInfo(localFile);
+                    var fi = new FileInfo(wf.FullPath);
                     var currentSnap = new LocalFileSnap(fi.Length, fi.LastWriteTimeUtc.Ticks);
 
-                    if (existingSnapshot.TryGetValue(rel, out LocalFileSnap recordedSnap)
+                    if (existingSnapshot.TryGetValue(wf.RelativePath, out LocalFileSnap recordedSnap)
                         && recordedSnap.Size == currentSnap.Size
                         && recordedSnap.LastWriteUtcTicks == currentSnap.LastWriteUtcTicks)
                     {
                         report.SkippedUnchanged++;
-                        nextSnapshot[rel] = recordedSnap;
+                        nextSnapshot[wf.RelativePath] = recordedSnap;
                     }
                     else
                     {
                         pendingUploads.Add(new PendingUploadItem
                         {
-                            LocalFullPath = localFile,
-                            RelativePath = rel,
+                            LocalFullPath = wf.FullPath,
+                            RelativePath = wf.RelativePath,
                             Snap = currentSnap
                         });
                     }
@@ -407,7 +544,6 @@ namespace MCP_FTP.Ftp
                     {
                         report.Errors.Add($"Upload '{item.RelativePath}': {ex.Message}");
                         // Omit failed upload from nextSnapshot so next sync always retries it
-                        // and does not seed missing remote parent directories from stale entries.
                     }
                 }
 
@@ -429,44 +565,30 @@ namespace MCP_FTP.Ftp
             int skippedRemoteDirs = 0;
             Dictionary<string, RemoteFileInfo> remoteFiles = forceUploadAll
                 ? new Dictionary<string, RemoteFileInfo>(StringComparer.OrdinalIgnoreCase)
-                : client.ListAllFilesRecursive("", matcher, out skippedRemoteDirs);
+                : client.ListAllFilesRecursive("", matcher, out skippedRemoteDirs, allowMissingStartDir: client.HasCustomRemoteBase);
             report.SkippedRemoteExcludedDirs = skippedRemoteDirs;
 
-            foreach (string localFile in Directory.EnumerateFiles(rootFull, "*", SearchOption.AllDirectories))
+            foreach (var wf in allowedFiles)
             {
-                string rel = localFile.Substring(rootFull.Length + 1).Replace('\\', '/');
-                if (matcher.IsExcluded(rel))
-                {
-                    report.SkippedExcluded++;
-                    continue;
-                }
-
-                var fi = new FileInfo(localFile);
+                var fi = new FileInfo(wf.FullPath);
                 var currentSnap = new LocalFileSnap(fi.Length, fi.LastWriteTimeUtc.Ticks);
 
-                if (!forceUploadAll && remoteFiles.TryGetValue(rel, out RemoteFileInfo remote))
+                if (!forceUploadAll && remoteFiles.TryGetValue(wf.RelativePath, out RemoteFileInfo remote) && IsRemoteUpToDate(remote, fi))
                 {
-                    bool sizeMatch = remote.Size == fi.Length;
-                    bool timeMatch = remote.ModifiedUtc != DateTime.MinValue
-                        && remote.ModifiedUtc >= fi.LastWriteTimeUtc.AddSeconds(-2);
-
-                    if (sizeMatch && timeMatch)
-                    {
-                        report.SkippedUnchanged++;
-                        nextSnapshot[rel] = currentSnap;
-                        continue;
-                    }
+                    report.SkippedUnchanged++;
+                    nextSnapshot[wf.RelativePath] = currentSnap;
+                    continue;
                 }
 
                 try
                 {
-                    client.UploadFile(localFile, rel);
-                    report.Uploaded.Add(rel);
-                    nextSnapshot[rel] = currentSnap;
+                    client.UploadFile(wf.FullPath, wf.RelativePath);
+                    report.Uploaded.Add(wf.RelativePath);
+                    nextSnapshot[wf.RelativePath] = currentSnap;
                 }
                 catch (Exception ex)
                 {
-                    report.Errors.Add($"Upload '{rel}': {ex.Message}");
+                    report.Errors.Add($"Upload '{wf.RelativePath}': {ex.Message}");
                 }
             }
 
@@ -484,6 +606,8 @@ namespace MCP_FTP.Ftp
         private static void ConsumeDeleteFile(FtpClientEx client, string deleteFilePath, Dictionary<string, LocalFileSnap> snapshot, SyncReport report)
         {
             string[] lines = File.ReadAllLines(deleteFilePath);
+            var transientFailedLines = new List<string>();
+
             foreach (string raw in lines)
             {
                 string rel = (raw ?? "").Trim().Replace('\\', '/').TrimStart('/');
@@ -495,20 +619,35 @@ namespace MCP_FTP.Ftp
                     report.Deleted.Add(rel);
                     snapshot?.Remove(rel);
                 }
+                catch (WebException wex) when (wex.Response is FtpWebResponse ftpResp && ftpResp.StatusCode == FtpStatusCode.ActionNotTakenFileUnavailable)
+                {
+                    // 550 = file already absent on server; record notice and evict from snapshot, do not retry forever
+                    report.Errors.Add($"Delete '{rel}': {wex.Message}");
+                    snapshot?.Remove(rel);
+                }
                 catch (Exception ex)
                 {
+                    // Transient network/auth error: preserve line in delete-file.txt so next sync retries deletion
                     report.Errors.Add($"Delete '{rel}': {ex.Message}");
+                    transientFailedLines.Add(rel);
                 }
             }
 
             try
             {
-                File.Delete(deleteFilePath);
-                report.DeleteFileConsumed = true;
+                if (transientFailedLines.Count == 0)
+                {
+                    File.Delete(deleteFilePath);
+                    report.DeleteFileConsumed = true;
+                }
+                else
+                {
+                    File.WriteAllLines(deleteFilePath, transientFailedLines, new UTF8Encoding(false));
+                }
             }
             catch (Exception ex)
             {
-                report.Errors.Add($"Remove delete-file.txt: {ex.Message}");
+                report.Errors.Add($"Update delete-file.txt: {ex.Message}");
             }
         }
     }

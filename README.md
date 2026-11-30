@@ -26,9 +26,11 @@ profiles/
 
 Example `exclude_config.txt`:
 ```text
-App_Data/local.db
+App_Data/*.db
+App_Data/*.db-wal
+App_Data/*.db-shm
+uploads/
 media/
-user_upload/
 temp/
 *.log
 ```

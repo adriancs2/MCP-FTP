@@ -113,6 +113,18 @@ namespace MCP_FTP.Ftp
         [JsonProperty("profile_name")]
         public string ProfileName { get; set; }
 
+        [JsonProperty("host")]
+        public string Host { get; set; }
+
+        [JsonProperty("port")]
+        public int Port { get; set; }
+
+        [JsonProperty("security_mode")]
+        public string SecurityMode { get; set; }
+
+        [JsonProperty("username")]
+        public string Username { get; set; }
+
         [JsonProperty("local_folder")]
         public string LocalFolder { get; set; }
 
@@ -122,9 +134,6 @@ namespace MCP_FTP.Ftp
         [JsonProperty("website_url")]
         public string WebsiteUrl { get; set; }
 
-        [JsonProperty("security_mode")]
-        public string SecurityMode { get; set; }
-
         [JsonProperty("exclude_config_path")]
         public string ExcludeConfigPath { get; set; }
 
@@ -133,6 +142,14 @@ namespace MCP_FTP.Ftp
 
         [JsonProperty("snapshot_path")]
         public string SnapshotPath { get; set; }
+    }
+
+    public enum TimestampPrecision
+    {
+        Unknown = 0,
+        ExactSeconds = 1,
+        MinuteOnly = 2,
+        DateOnly = 3
     }
 
     public struct LocalFileSnap
@@ -160,6 +177,9 @@ namespace MCP_FTP.Ftp
 
         [JsonProperty("is_dir")]
         public bool IsDir { get; set; }
+
+        [JsonIgnore]
+        public TimestampPrecision Precision { get; set; }
     }
 
     public class SyncReport

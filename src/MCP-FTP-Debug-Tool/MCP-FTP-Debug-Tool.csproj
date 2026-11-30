@@ -58,6 +58,7 @@
     <Compile Include="Harness\TestModels.cs" />
     <Compile Include="Harness\LoopbackFtpServer.cs" />
     <Compile Include="Suites\CoreAndSyncTests.cs" />
+    <Compile Include="Suites\RegressionAndCliTests.cs" />
     <Compile Include="Suites\LiveProfileTests.cs" />
     <Compile Include="UI\DebugMainForm.cs">
       <SubType>Form</SubType>

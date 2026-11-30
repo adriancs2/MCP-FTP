@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Net;
+using System.Security.Cryptography;
+using System.Text;
 
 namespace MCP_FTP.Ftp
 {
@@ -11,18 +13,25 @@ namespace MCP_FTP.Ftp
         private readonly string _host;
         private readonly int _port;
         private readonly NetworkCredential _cred;
+        private readonly string _credGroupHash;
         private readonly string _baseRemotePath;
         private readonly HashSet<string> _knownDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private bool _baseDirEnsured;
 
         public bool UseSsl { get; private set; }
         public string EffectiveSecurityMode => UseSsl ? "ExplicitFTPS" : "PlainFTP";
+        public bool HasCustomRemoteBase => !string.IsNullOrEmpty(_baseRemotePath);
 
         public FtpClientEx(FtpProfileConfig cfg)
         {
             _host = (cfg.Host ?? "").Trim();
             _port = cfg.Port > 0 ? cfg.Port : 21;
-            _cred = new NetworkCredential(cfg.Username ?? "", cfg.GetPlainPassword());
+            string user = cfg.Username ?? "";
+            string pass = cfg.GetPlainPassword();
+            _cred = new NetworkCredential(user, pass);
+            _credGroupHash = ComputeCredentialGroupHash(_host, _port, user, pass);
             _baseRemotePath = NormalizeRemoteBase(cfg.RemoteFolder);
+            _baseDirEnsured = string.IsNullOrEmpty(_baseRemotePath);
 
             string mode = (cfg.SecurityMode ?? "Auto").Trim();
             if (mode.Equals("PlainFTP", StringComparison.OrdinalIgnoreCase))
@@ -49,6 +58,19 @@ namespace MCP_FTP.Ftp
             }
         }
 
+        private static string ComputeCredentialGroupHash(string host, int port, string user, string pass)
+        {
+            using (var sha = SHA256.Create())
+            {
+                byte[] bytes = Encoding.UTF8.GetBytes($"{host?.ToLowerInvariant()}|{port}|{user}|{pass}");
+                byte[] hash = sha.ComputeHash(bytes);
+                var sb = new StringBuilder(16);
+                for (int i = 0; i < 8; i++)
+                    sb.Append(hash[i].ToString("x2"));
+                return "mcpftp_" + sb.ToString();
+            }
+        }
+
         private static string NormalizeRemoteBase(string path)
         {
             if (string.IsNullOrWhiteSpace(path) || path.Trim() == "/")
@@ -56,41 +78,96 @@ namespace MCP_FTP.Ftp
             return "/" + path.Replace('\\', '/').Trim('/');
         }
 
-        private string BuildUri(string relativePath, bool isDir = false)
+        private string BuildUri(string relativePath, bool isDir = false, string rawAbsolutePath = null)
         {
-            string rel = (relativePath ?? "").Replace('\\', '/').Trim('/');
-            string fullPath = _baseRemotePath;
-            if (!string.IsNullOrEmpty(rel))
-                fullPath += "/" + rel;
-            if (string.IsNullOrEmpty(fullPath))
-                fullPath = "/";
-            else if (isDir && !fullPath.EndsWith("/"))
+            string fullPath;
+            if (rawAbsolutePath != null)
+            {
+                fullPath = "/" + rawAbsolutePath.Replace('\\', '/').Trim('/');
+            }
+            else
+            {
+                string rel = (relativePath ?? "").Replace('\\', '/').Trim('/');
+                fullPath = _baseRemotePath;
+                if (!string.IsNullOrEmpty(rel))
+                    fullPath += "/" + rel;
+                if (string.IsNullOrEmpty(fullPath))
+                    fullPath = "/";
+            }
+
+            if (isDir && !fullPath.EndsWith("/"))
                 fullPath += "/";
 
             return $"ftp://{_host}:{_port}{fullPath}";
         }
 
-        private FtpWebRequest CreateRequest(string relativePath, string method, bool isDir = false)
+        private FtpWebRequest CreateRequest(string relativePath, string method, bool isDir = false, bool freshConnection = false, string rawAbsolutePath = null)
         {
-            var req = (FtpWebRequest)WebRequest.Create(BuildUri(relativePath, isDir));
+            var req = (FtpWebRequest)WebRequest.Create(BuildUri(relativePath, isDir, rawAbsolutePath));
             req.Method = method;
             req.Credentials = _cred;
             req.UseBinary = true;
             req.UsePassive = true;
-            req.KeepAlive = true;
             req.EnableSsl = UseSsl;
             req.Timeout = 20000;
             req.ReadWriteTimeout = 30000;
+
+            if (freshConnection)
+            {
+                req.KeepAlive = false;
+                req.ConnectionGroupName = "probe_" + Guid.NewGuid().ToString("N");
+            }
+            else
+            {
+                req.KeepAlive = true;
+                req.ConnectionGroupName = $"{_credGroupHash}:{(UseSsl ? "tls" : "plain")}";
+            }
+
             return req;
         }
 
         public void ProbeConnection()
         {
-            var req = CreateRequest("", WebRequestMethods.Ftp.PrintWorkingDirectory, true);
+            // Always force a fresh unpooled TCP/TLS login so edited/wrong passwords never reuse an older open socket
+            var req = CreateRequest("", WebRequestMethods.Ftp.PrintWorkingDirectory, isDir: true, freshConnection: true);
             using (var resp = (FtpWebResponse)req.GetResponse())
             {
                 _ = resp.StatusCode;
             }
+        }
+
+        public void EnsureBaseRemoteFolderExists()
+        {
+            if (_baseDirEnsured || string.IsNullOrEmpty(_baseRemotePath))
+            {
+                _baseDirEnsured = true;
+                return;
+            }
+
+            string[] parts = _baseRemotePath.Trim('/').Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+            string current = "";
+            foreach (string part in parts)
+            {
+                current += "/" + part;
+                try
+                {
+                    var req = CreateRequest("", WebRequestMethods.Ftp.MakeDirectory, isDir: false, freshConnection: false, rawAbsolutePath: current);
+                    using (var resp = (FtpWebResponse)req.GetResponse()) { }
+                }
+                catch (WebException ex)
+                {
+                    if (ex.Response is FtpWebResponse ftpResp && ftpResp.StatusCode == FtpStatusCode.ActionNotTakenFileUnavailable)
+                    {
+                        // 550 = directory already exists
+                    }
+                    else
+                    {
+                        throw;
+                    }
+                }
+            }
+
+            _baseDirEnsured = true;
         }
 
         public List<RemoteFileInfo> ListDirectory(string relativeDir)
@@ -114,13 +191,13 @@ namespace MCP_FTP.Ftp
             return results;
         }
 
-        public Dictionary<string, RemoteFileInfo> ListAllFilesRecursive(string startDir = "", ExcludeMatcher matcher = null)
+        public Dictionary<string, RemoteFileInfo> ListAllFilesRecursive(string startDir = "", ExcludeMatcher matcher = null, bool allowMissingStartDir = false)
         {
             int ignored = 0;
-            return ListAllFilesRecursive(startDir, matcher, out ignored);
+            return ListAllFilesRecursive(startDir, matcher, out ignored, allowMissingStartDir);
         }
 
-        public Dictionary<string, RemoteFileInfo> ListAllFilesRecursive(string startDir, ExcludeMatcher matcher, out int skippedExcludedDirs)
+        public Dictionary<string, RemoteFileInfo> ListAllFilesRecursive(string startDir, ExcludeMatcher matcher, out int skippedExcludedDirs, bool allowMissingStartDir = false)
         {
             skippedExcludedDirs = 0;
             var map = new Dictionary<string, RemoteFileInfo>(StringComparer.OrdinalIgnoreCase);
@@ -130,20 +207,27 @@ namespace MCP_FTP.Ftp
                 skippedExcludedDirs++;
                 return map;
             }
-            WalkRemote(normStart, map, matcher, ref skippedExcludedDirs);
+            WalkRemote(normStart, map, matcher, ref skippedExcludedDirs, isStartDir: true, allowMissingStartDir: allowMissingStartDir);
             return map;
         }
 
-        private void WalkRemote(string dir, Dictionary<string, RemoteFileInfo> map, ExcludeMatcher matcher, ref int skippedExcludedDirs)
+        private void WalkRemote(string dir, Dictionary<string, RemoteFileInfo> map, ExcludeMatcher matcher, ref int skippedExcludedDirs, bool isStartDir, bool allowMissingStartDir)
         {
             List<RemoteFileInfo> entries;
             try
             {
                 entries = ListDirectory(dir);
             }
-            catch
+            catch (WebException ex)
             {
-                return;
+                // Never swallow 530 login errors, 421 service unavailable, TLS failures, or socket timeouts.
+                // Only ignore 550 (directory missing / permission denied) on child folders or when initial sync probes an uncreated remote_folder.
+                if (ex.Response is FtpWebResponse ftpResp && ftpResp.StatusCode == FtpStatusCode.ActionNotTakenFileUnavailable)
+                {
+                    if (!isStartDir || allowMissingStartDir)
+                        return;
+                }
+                throw;
             }
 
             foreach (var entry in entries)
@@ -156,7 +240,7 @@ namespace MCP_FTP.Ftp
                         skippedExcludedDirs++;
                         continue;
                     }
-                    WalkRemote(entry.Path, map, matcher, ref skippedExcludedDirs);
+                    WalkRemote(entry.Path, map, matcher, ref skippedExcludedDirs, isStartDir: false, allowMissingStartDir: false);
                 }
                 else
                 {
@@ -199,6 +283,8 @@ namespace MCP_FTP.Ftp
 
         public void EnsureDirectoryExists(string relativeDir)
         {
+            EnsureBaseRemoteFolderExists();
+
             string norm = (relativeDir ?? "").Replace('\\', '/').Trim('/');
             if (string.IsNullOrEmpty(norm) || _knownDirs.Contains(norm))
                 return;
@@ -245,6 +331,8 @@ namespace MCP_FTP.Ftp
 
         public void UploadFile(string localPath, string relativeRemotePath)
         {
+            EnsureBaseRemoteFolderExists();
+
             string norm = relativeRemotePath.Replace('\\', '/').Trim('/');
             int lastSlash = norm.LastIndexOf('/');
             string parentDir = lastSlash > 0 ? norm.Substring(0, lastSlash) : null;
@@ -257,11 +345,17 @@ namespace MCP_FTP.Ftp
             {
                 UploadFileCore(localPath, norm);
             }
-            catch (WebException ex) when (parentDir != null && IsMissingRemoteDirectoryError(ex))
+            catch (WebException ex) when ((parentDir != null || HasCustomRemoteBase) && IsMissingRemoteDirectoryError(ex))
             {
-                // Cached parent directory was missing on server; recreate directory chain and retry once
-                ForgetDirectoryChain(parentDir);
-                EnsureDirectoryExists(parentDir);
+                // Cached parent or remote_folder was missing on server; recreate directory chain and retry once
+                _baseDirEnsured = string.IsNullOrEmpty(_baseRemotePath);
+                if (parentDir != null)
+                    ForgetDirectoryChain(parentDir);
+
+                EnsureBaseRemoteFolderExists();
+                if (parentDir != null)
+                    EnsureDirectoryExists(parentDir);
+
                 UploadFileCore(localPath, norm);
             }
         }
@@ -291,6 +385,32 @@ namespace MCP_FTP.Ftp
             }
         }
 
+        public bool TryGetFileSize(string relativeRemotePath, out long size)
+        {
+            size = -1;
+            string norm = (relativeRemotePath ?? "").Replace('\\', '/').Trim('/');
+            if (string.IsNullOrEmpty(norm))
+                return false;
+
+            try
+            {
+                var req = CreateRequest(norm, WebRequestMethods.Ftp.GetFileSize, false);
+                using (var resp = (FtpWebResponse)req.GetResponse())
+                {
+                    if (resp.ContentLength >= 0)
+                    {
+                        size = resp.ContentLength;
+                        return true;
+                    }
+                }
+            }
+            catch
+            {
+                // Server may not support SIZE or file does not exist (handled on RETR)
+            }
+            return false;
+        }
+
         public long DownloadFile(string relativeRemotePath, string localDestinationPath)
         {
             string norm = (relativeRemotePath ?? "").Replace('\\', '/').Trim('/');
@@ -318,7 +438,7 @@ namespace MCP_FTP.Ftp
             return bytesWritten;
         }
 
-        public byte[] DownloadBytes(string relativeRemotePath, int maxBytes, out bool truncated)
+        public byte[] DownloadBytes(string relativeRemotePath, int maxBytes, out bool truncated, long startOffset = 0)
         {
             truncated = false;
             string norm = (relativeRemotePath ?? "").Replace('\\', '/').Trim('/');
@@ -326,6 +446,9 @@ namespace MCP_FTP.Ftp
                 throw new ArgumentException("Remote file path is required.");
 
             var req = CreateRequest(norm, WebRequestMethods.Ftp.DownloadFile, false);
+            if (startOffset > 0)
+                req.ContentOffset = startOffset;
+
             using (var ms = new MemoryStream())
             {
                 try
@@ -402,7 +525,14 @@ namespace MCP_FTP.Ftp
             }
 
             string fullRel = string.IsNullOrEmpty(parentDir) ? name : parentDir + "/" + name;
-            return new RemoteFileInfo { Path = fullRel, Size = size, ModifiedUtc = modifiedUtc, IsDir = isDir };
+            return new RemoteFileInfo
+            {
+                Path = fullRel,
+                Size = size,
+                ModifiedUtc = modifiedUtc,
+                IsDir = isDir,
+                Precision = modifiedUtc != DateTime.MinValue ? TimestampPrecision.ExactSeconds : TimestampPrecision.Unknown
+            };
         }
 
         public static RemoteFileInfo ParseUnixListLine(string line, string parentDir)
@@ -418,13 +548,21 @@ namespace MCP_FTP.Ftp
             if (name == "." || name == ".." || name == ".ftpquota") return null;
 
             long.TryParse(parts[4], out long size);
-            DateTime modifiedUtc = ParseUnixListDate(parts[5], parts[6], parts[7]);
+            DateTime modifiedUtc = ParseUnixListDate(parts[5], parts[6], parts[7], out TimestampPrecision precision);
             string fullRel = string.IsNullOrEmpty(parentDir) ? name : parentDir + "/" + name;
-            return new RemoteFileInfo { Path = fullRel, Size = size, ModifiedUtc = modifiedUtc, IsDir = isDir };
+            return new RemoteFileInfo
+            {
+                Path = fullRel,
+                Size = size,
+                ModifiedUtc = modifiedUtc,
+                IsDir = isDir,
+                Precision = precision
+            };
         }
 
-        private static DateTime ParseUnixListDate(string month, string day, string yearOrTime)
+        private static DateTime ParseUnixListDate(string month, string day, string yearOrTime, out TimestampPrecision precision)
         {
+            precision = TimestampPrecision.Unknown;
             string combined = $"{month} {day} {yearOrTime}";
             if (yearOrTime.Contains(":"))
             {
@@ -433,6 +571,7 @@ namespace MCP_FTP.Ftp
                     CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal, out DateTime dt))
                 {
                     if (dt > DateTime.Now.AddDays(2)) dt = dt.AddYears(-1);
+                    precision = TimestampPrecision.MinuteOnly;
                     return dt.ToUniversalTime();
                 }
             }
@@ -441,6 +580,7 @@ namespace MCP_FTP.Ftp
                 if (DateTime.TryParseExact(combined, new[] { "MMM d yyyy", "MMM dd yyyy" },
                     CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal, out DateTime dt))
                 {
+                    precision = TimestampPrecision.DateOnly;
                     return dt.ToUniversalTime();
                 }
             }

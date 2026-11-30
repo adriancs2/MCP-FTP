@@ -284,6 +284,9 @@ namespace MCP_FTP_Debug_Tool.Suites
                             return ($"Verified {tools.Count} MCP tools over JSON-RPC stdio ({Path.GetFileName(exePath)})", null);
                         }
                     });
+
+                    // Run extended QA bug-regression & CLI suite against the same loopback harness
+                    RegressionAndCliTests.RunAll(runner, report, server, sandboxBase);
                 }
             }
             finally

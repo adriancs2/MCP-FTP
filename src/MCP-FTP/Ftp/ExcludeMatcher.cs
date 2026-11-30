@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Text.RegularExpressions;
 
 namespace MCP_FTP.Ftp
@@ -12,8 +11,10 @@ namespace MCP_FTP.Ftp
         private class Rule
         {
             public bool DirOnly;
-            public string RawNormalized;
-            public Regex Pattern;
+            public bool HasSlash;
+            public Regex ExactPattern;
+            public Regex SubpathPattern;
+            public Regex SegmentPattern;
         }
 
         public ExcludeMatcher(string excludeConfigText, string localRoot = null)
@@ -44,14 +45,31 @@ namespace MCP_FTP.Ftp
 
                 bool dirOnly = line.EndsWith("/");
                 string clean = line.TrimEnd('/');
-                string regexStr = "^" + Regex.Escape(clean).Replace("\\*", ".*").Replace("\\?", ".") + (dirOnly ? "(/.*)?$" : "(/.*)?$");
+                if (string.IsNullOrEmpty(clean))
+                    continue;
 
-                _rules.Add(new Rule
+                bool hasSlash = clean.Contains("/");
+                if (hasSlash)
                 {
-                    DirOnly = dirOnly,
-                    RawNormalized = clean,
-                    Pattern = new Regex(regexStr, RegexOptions.IgnoreCase | RegexOptions.Compiled)
-                });
+                    string escaped = Regex.Escape(clean).Replace("\\*", ".*").Replace("\\?", ".");
+                    _rules.Add(new Rule
+                    {
+                        DirOnly = dirOnly,
+                        HasSlash = true,
+                        ExactPattern = new Regex("^" + escaped + "$", RegexOptions.IgnoreCase | RegexOptions.Compiled),
+                        SubpathPattern = new Regex("^" + escaped + "/.*$", RegexOptions.IgnoreCase | RegexOptions.Compiled)
+                    });
+                }
+                else
+                {
+                    string segEscaped = Regex.Escape(clean).Replace("\\*", "[^/]*").Replace("\\?", "[^/]");
+                    _rules.Add(new Rule
+                    {
+                        DirOnly = dirOnly,
+                        HasSlash = false,
+                        SegmentPattern = new Regex("^" + segEscaped + "$", RegexOptions.IgnoreCase | RegexOptions.Compiled)
+                    });
+                }
             }
         }
 
@@ -61,16 +79,36 @@ namespace MCP_FTP.Ftp
                 return false;
 
             string norm = relativePath.Replace('\\', '/').Trim('/');
-            string fileName = Path.GetFileName(norm);
+            if (string.IsNullOrEmpty(norm))
+                return false;
+
+            string[] segments = norm.Split('/');
 
             foreach (var r in _rules)
             {
-                if (r.Pattern.IsMatch(norm))
-                    return true;
+                if (r.HasSlash)
+                {
+                    // Anything nested inside an excluded directory path is always excluded
+                    if (r.SubpathPattern.IsMatch(norm))
+                        return true;
 
-                // Match basename if rule has no slash (e.g. "*.log" or ".git")
-                if (!r.RawNormalized.Contains("/") && !string.IsNullOrEmpty(fileName) && r.Pattern.IsMatch(fileName))
-                    return true;
+                    if (r.ExactPattern.IsMatch(norm) && (!r.DirOnly || isDirectory))
+                        return true;
+                }
+                else
+                {
+                    // Parent segments are always directories (e.g. "vendor/node_modules/pkg/index.js" matches "node_modules/")
+                    for (int i = 0; i < segments.Length - 1; i++)
+                    {
+                        if (r.SegmentPattern.IsMatch(segments[i]))
+                            return true;
+                    }
+
+                    // Leaf segment respects DirOnly (so "temp_dir/" excludes directory "temp_dir" without excluding a plain file "temp_dir")
+                    string leaf = segments[segments.Length - 1];
+                    if (r.SegmentPattern.IsMatch(leaf) && (!r.DirOnly || isDirectory))
+                        return true;
+                }
             }
 
             return false;

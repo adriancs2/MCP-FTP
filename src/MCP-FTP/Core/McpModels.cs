@@ -64,7 +64,7 @@ namespace MCP_FTP.Core
         [JsonProperty("type")]
         public string Type { get; set; }
 
-        [JsonProperty("description")]
+        [JsonProperty("description", NullValueHandling = NullValueHandling.Ignore)]
         public string Description { get; set; }
 
         [JsonProperty("default", NullValueHandling = NullValueHandling.Ignore)]

@@ -108,6 +108,7 @@ namespace MCP_FTP_Debug_Tool.Harness
                     string cwd = "/";
                     string pendingUser = null;
                     bool authed = false;
+                    long restOffset = 0;
 
                     SendReply(writer, 220, "LoopbackFtpServer Ready");
 
@@ -262,6 +263,21 @@ namespace MCP_FTP_Debug_Tool.Harness
                                 break;
                             }
 
+                            case "REST":
+                            {
+                                if (long.TryParse(arg, NumberStyles.Integer, CultureInfo.InvariantCulture, out long pos) && pos >= 0)
+                                {
+                                    restOffset = pos;
+                                    SendReply(writer, 350, $"Restarting at {restOffset}");
+                                }
+                                else
+                                {
+                                    restOffset = 0;
+                                    SendReply(writer, 501, "Invalid REST offset");
+                                }
+                                break;
+                            }
+
                             case "PASV":
                             {
                                 pasvListener?.Stop();
@@ -312,7 +328,10 @@ namespace MCP_FTP_Debug_Tool.Harness
                                     foreach (string f in Directory.GetFiles(phys))
                                     {
                                         var fi = new FileInfo(f);
-                                        string dt = fi.LastWriteTime.ToString("MMM dd HH:mm", CultureInfo.InvariantCulture);
+                                        bool olderThanSixMonths = fi.LastWriteTimeUtc < DateTime.UtcNow.AddDays(-180);
+                                        string dt = olderThanSixMonths
+                                            ? fi.LastWriteTime.ToString("MMM dd  yyyy", CultureInfo.InvariantCulture)
+                                            : fi.LastWriteTime.ToString("MMM dd HH:mm", CultureInfo.InvariantCulture);
                                         dataWriter.WriteLine($"-rw-r--r--   1 user group {fi.Length,10} {dt} {fi.Name}");
                                     }
                                     dataWriter.Flush();
@@ -378,6 +397,11 @@ namespace MCP_FTP_Debug_Tool.Harness
                                 using (var dataStream = dataClient.GetStream())
                                 using (var fs = File.OpenRead(phys))
                                 {
+                                    if (restOffset > 0 && restOffset < fs.Length)
+                                        fs.Seek(restOffset, SeekOrigin.Begin);
+                                    else if (restOffset >= fs.Length)
+                                        fs.Seek(0, SeekOrigin.End);
+                                    restOffset = 0;
                                     fs.CopyTo(dataStream);
                                 }
                                 pasvListener.Stop();

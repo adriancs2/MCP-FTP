@@ -159,7 +159,7 @@ namespace MCP_FTP.Ftp
             }
             else if (!File.Exists(excludePath))
             {
-                File.WriteAllText(excludePath, "# One relative path or folder per line\n# Example:\n# App_Data/local.db\n# temp/\n", utf8NoBom);
+                File.WriteAllText(excludePath, "# One relative path, glob, or folder per line\n# Protect local & live SQLite databases and runtime uploads:\nApp_Data/*.db\nApp_Data/*.db-wal\nApp_Data/*.db-shm\nuploads/\n", utf8NoBom);
             }
         }
 
@@ -196,10 +196,13 @@ namespace MCP_FTP.Ftp
                     list.Add(new PublicProfileSummary
                     {
                         ProfileName = name,
+                        Host = cfg.Host,
+                        Port = cfg.Port > 0 ? cfg.Port : 21,
+                        SecurityMode = cfg.SecurityMode,
+                        Username = cfg.Username,
                         LocalFolder = cfg.LocalFolder,
                         RemoteFolder = cfg.RemoteFolder,
                         WebsiteUrl = cfg.WebsiteUrl,
-                        SecurityMode = cfg.SecurityMode,
                         ExcludeConfigPath = GetExcludeConfigPath(name),
                         DeleteFilePath = GetDeleteFilePath(name),
                         SnapshotPath = GetSnapshotPath(name)
