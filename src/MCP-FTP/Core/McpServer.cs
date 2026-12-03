@@ -46,7 +46,13 @@ namespace MCP_FTP.Core
                 try
                 {
                     var request = JsonConvert.DeserializeObject<JsonRpcRequest>(line);
-                    HandleRequest(request);
+                    // Tool calls run on worker threads so a long call (an open WinForms
+                    // dialog, a big FTP sync) never blocks other requests on this pipe.
+                    // One mcp-ftp process can be shared by several Claude sessions.
+                    if (request != null && request.Method == "tools/call")
+                        System.Threading.Tasks.Task.Run(() => HandleRequest(request));
+                    else
+                        HandleRequest(request);
                 }
                 catch (JsonException ex)
                 {

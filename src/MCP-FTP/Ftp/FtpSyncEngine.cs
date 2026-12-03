@@ -479,7 +479,7 @@ namespace MCP_FTP.Ftp
             }
         }
 
-        private struct LocalWorkFile
+        internal struct LocalWorkFile
         {
             public string FullPath;
             public string RelativePath;
@@ -501,7 +501,7 @@ namespace MCP_FTP.Ftp
             return results;
         }
 
-        private static void WalkLocalDirectory(string currentFullDir, string currentRelDir, ExcludeMatcher matcher, List<LocalWorkFile> results, ref int skippedExcluded)
+        internal static void WalkLocalDirectory(string currentFullDir, string currentRelDir, ExcludeMatcher matcher, List<LocalWorkFile> results, ref int skippedExcluded)
         {
             foreach (string subDir in Directory.GetDirectories(currentFullDir))
             {

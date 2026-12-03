@@ -58,6 +58,18 @@ namespace MCP_FTP
                         return report.Errors.Count == 0 ? 0 : 1;
                     }
 
+                    if (cmd == "--upload")
+                    {
+                        if (args.Length < 3)
+                            throw new ArgumentException("Usage: mcp-ftp.exe --upload <profile> <path1> [path2 ...] [--all]");
+
+                        bool includeExcluded = args.Skip(2).Any(a => a.Equals("--all", StringComparison.OrdinalIgnoreCase));
+                        var targets = args.Skip(2).Where(a => !a.Equals("--all", StringComparison.OrdinalIgnoreCase));
+                        var report = FtpTargetedUpload.UploadPaths(args[1], targets, includeExcluded);
+                        Console.WriteLine(JsonConvert.SerializeObject(report, Formatting.Indented));
+                        return report.Errors.Count == 0 ? 0 : 1;
+                    }
+
                     if (cmd == "--delete-dirs")
                     {
                         if (args.Length < 3)
@@ -151,6 +163,7 @@ namespace MCP_FTP
             Console.WriteLine("  mcp-ftp.exe --create-profile [options]           Create profile (UI or --show-ui false)");
             Console.WriteLine("  mcp-ftp.exe --edit-profile <profile> [options]   Edit profile (UI or --show-ui false)");
             Console.WriteLine("  mcp-ftp.exe --sync <profile> [--force] [--verify] [--prune]  Sync local folder to FTP");
+            Console.WriteLine("  mcp-ftp.exe --upload <profile> <p1> [p2 ...] [--all]  Upload only these files/folders");
             Console.WriteLine("  mcp-ftp.exe --delete-dirs <profile> <d1> [d2 ...] Remove empty remote folders");
             Console.WriteLine("  mcp-ftp.exe --list-remote <profile> [--all]      List remote files recursively");
             Console.WriteLine("  mcp-ftp.exe --read-remote <profile> <path> [n]   Read remote UTF-8 file (optional tail lines)");
@@ -242,6 +255,14 @@ namespace MCP_FTP
                 Application.SetCompatibleTextRenderingDefault(false);
                 using (var form = new ProfileEditorForm(isEdit ? draft.ProfileName : null, draft))
                 {
+                    // Spend a hidden-launch SW_HIDE on a harmless first ShowWindow (see UiRunner).
+                    NativeWin.ShowWindow(form.Handle, NativeWin.SW_HIDE);
+                    form.Shown += (s, e) =>
+                    {
+                        if (!NativeWin.IsWindowVisible(form.Handle))
+                            NativeWin.ShowWindow(form.Handle, NativeWin.SW_SHOWNORMAL);
+                        form.Activate();
+                    };
                     var res = form.ShowDialog();
                     return res == DialogResult.OK ? 0 : 1;
                 }

@@ -10,6 +10,18 @@ using System.Windows.Forms;
 
 namespace MCP_FTP.Tools
 {
+    internal static class NativeWin
+    {
+        public const int SW_HIDE = 0;
+        public const int SW_SHOWNORMAL = 1;
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        public static extern bool IsWindowVisible(IntPtr hWnd);
+    }
+
     internal static class UiRunner
     {
         public static (DialogResult Result, string SavedProfile) ShowProfileDialog(string existingProfile = null, ProfileDraft prefill = null)
@@ -26,6 +38,26 @@ namespace MCP_FTP.Tools
                     Application.SetCompatibleTextRenderingDefault(false);
                     using (var form = new ProfileEditorForm(existingProfile, prefill))
                     {
+                        // Spawned from a background process: force the dialog in front,
+                        // otherwise it can hide behind other windows indefinitely.
+                        form.TopMost = true;
+                        form.StartPosition = FormStartPosition.CenterScreen;
+
+                        // Hosts like Claude desktop start this process with STARTUPINFO
+                        // wShowWindow = SW_HIDE (Node's windowsHide). Windows applies that to the
+                        // FIRST ShowWindow call in the process, so ShowDialog's own call would
+                        // leave the dialog invisible and the tool call would wait forever.
+                        // Spend that first call here (SW_HIDE on a not-yet-shown form is harmless).
+                        NativeWin.ShowWindow(form.Handle, NativeWin.SW_HIDE);
+
+                        form.Shown += (s, e) =>
+                        {
+                            // Belt and braces: if still hidden, show it explicitly.
+                            if (!NativeWin.IsWindowVisible(form.Handle))
+                                NativeWin.ShowWindow(form.Handle, NativeWin.SW_SHOWNORMAL);
+                            form.Activate();
+                            form.BringToFront();
+                        };
                         result = form.ShowDialog();
                         savedName = form.SavedProfileName;
                     }

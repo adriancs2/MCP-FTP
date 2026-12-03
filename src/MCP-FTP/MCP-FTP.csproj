@@ -69,6 +69,7 @@
     <Compile Include="Ftp\ExcludeMatcher.cs" />
     <Compile Include="Ftp\FtpClientEx.cs" />
     <Compile Include="Ftp\FtpSyncEngine.cs" />
+    <Compile Include="Ftp\FtpTargetedUpload.cs" />
     <Compile Include="Ftp\ProfileModels.cs" />
     <Compile Include="Ftp\ProfileStore.cs" />
     <Compile Include="UI\ProfileEditorForm.cs">

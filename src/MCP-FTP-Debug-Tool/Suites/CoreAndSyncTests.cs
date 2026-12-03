@@ -245,6 +245,34 @@ namespace MCP_FTP_Debug_Tool.Suites
                         return ("delete-file.txt consumed and remote file deleted", server.GetWireLogSnapshot());
                     });
 
+                    // 11b. Targeted upload: only named files/folders go up; other pending edits stay local
+                    runner.RunCase(report, "Loopback FTP", "Targeted Upload (files + folder) Leaves Other Pending Changes Alone", () =>
+                    {
+                        server.ResetCountersAndLog();
+                        WriteUtf8(Path.Combine(localWorkspace, "target_one.txt"), "one");
+                        WriteUtf8(Path.Combine(localWorkspace, "tdir", "a.txt"), "a");
+                        WriteUtf8(Path.Combine(localWorkspace, "tdir", "sub", "b.txt"), "b");
+                        WriteUtf8(Path.Combine(localWorkspace, "tdir", "skip.bak"), "excluded");
+                        WriteUtf8(Path.Combine(localWorkspace, "pending_untouched.txt"), "must stay local");
+
+                        var up = FtpTargetedUpload.UploadPaths(testProfile, new[] { "target_one.txt", "tdir/", "App_Data/local.db", "../escape.txt", "missing.txt" });
+                        DiagnosticRunner.AssertEqual("targeted_upload", up.SyncMode, "Mode");
+                        DiagnosticRunner.AssertEqual(3, up.Uploaded.Count, "Uploaded count (target_one + tdir/a + tdir/sub/b)");
+                        DiagnosticRunner.AssertEqual(3, up.Errors.Count, "Errors: excluded App_Data, path escape, missing");
+                        DiagnosticRunner.AssertTrue(File.Exists(Path.Combine(remoteDisk, "target_one.txt")), "target_one.txt uploaded");
+                        DiagnosticRunner.AssertTrue(File.Exists(Path.Combine(remoteDisk, "tdir", "sub", "b.txt")), "nested folder file uploaded");
+                        DiagnosticRunner.AssertTrue(!File.Exists(Path.Combine(remoteDisk, "tdir", "skip.bak")), "excluded *.bak inside folder not uploaded");
+                        DiagnosticRunner.AssertTrue(!File.Exists(Path.Combine(remoteDisk, "pending_untouched.txt")), "non-target pending file must NOT upload");
+                        DiagnosticRunner.AssertTrue(!up.Uploaded.Exists(u => u.StartsWith("App_Data", StringComparison.OrdinalIgnoreCase)), "excluded App_Data not uploaded");
+
+                        // Snapshot updated for targets, so the next full sync only sends the untouched file.
+                        var sync = FtpSyncEngine.SyncProfile(testProfile);
+                        DiagnosticRunner.AssertEqual(1, sync.Uploaded.Count, "Follow-up sync uploads only the non-target file");
+                        DiagnosticRunner.AssertEqual("pending_untouched.txt", sync.Uploaded[0], "Follow-up sync file");
+
+                        return ("3 targets uploaded, excludes/escape/missing reported, untouched file left for sync", server.GetWireLogSnapshot());
+                    });
+
                     // 12. MCP JSON-RPC Stdio Subprocess Integration Test
                     runner.RunCase(report, "MCP Stdio", "End-to-End JSON-RPC Protocol (initialize, tools/list, tools/call)", () =>
                     {

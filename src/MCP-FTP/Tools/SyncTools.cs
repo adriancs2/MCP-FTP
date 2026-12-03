@@ -48,6 +48,29 @@ namespace MCP_FTP.Tools
         }
     }
 
+    public class UploadTool : ITool
+    {
+        public string Name => "ftp_upload";
+        public string Description => "Upload ONLY the specified local files and/or folders (folders are uploaded recursively) to the FTP server, leaving all other pending local changes untouched. Paths are relative to the profile's local_folder (absolute paths inside it are also accepted; paths outside it are refused). Respects exclude_config.txt unless include_excluded is true. Always uploads the targets (no change detection) and does not consume delete-file.txt. Updates sync_snapshot.txt for the uploaded files when a snapshot exists.";
+        public ToolParamList Params => new ToolParamList()
+            .String("profile", "Profile name.", required: true)
+            .Array("paths", "Local files or folders to upload, relative to local_folder (e.g. ['index.php', 'assets/css', 'api/']).", required: true, itemsType: "string")
+            .Bool("include_excluded", "If true, also upload targets/files matched by exclude_config.txt.", required: false, defaultValue: false);
+
+        public ToolResult Execute(JObject args)
+        {
+            string profile = args.Value<string>("profile");
+            var arr = args["paths"] as JArray;
+            if (arr == null || arr.Count == 0)
+                throw new ArgumentException("paths array is required and must not be empty.");
+
+            List<string> paths = arr.Select(t => t.Value<string>()).Where(s => !string.IsNullOrWhiteSpace(s)).ToList();
+            bool includeExcluded = args.Value<bool?>("include_excluded") ?? false;
+            var report = FtpTargetedUpload.UploadPaths(profile, paths, includeExcluded);
+            return ToolResult.Success(JsonConvert.SerializeObject(report, Formatting.Indented));
+        }
+    }
+
     public class GetExcludesTool : ITool
     {
         public string Name => "ftp_get_excludes";

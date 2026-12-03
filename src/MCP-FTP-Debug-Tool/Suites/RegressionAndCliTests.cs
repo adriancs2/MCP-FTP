@@ -29,8 +29,8 @@ namespace MCP_FTP_Debug_Tool.Suites
 
             try
             {
-                // 13. [CRITICAL-1] MCP Array Schema Validity (No "description": null) + All 11 Tools Callable
-                runner.RunCase(report, "Bug Regression", "MCP JSON-RPC Array Schema Validity (No null description, 11 Tools)", () =>
+                // 13. [CRITICAL-1] MCP Array Schema Validity (No "description": null) + All 13 Tools Callable
+                runner.RunCase(report, "Bug Regression", "MCP JSON-RPC Array Schema Validity (No null description, 13 Tools)", () =>
                 {
                     string exePath = typeof(MCP_FTP.Core.McpServer).Assembly.Location;
                     var psi = new ProcessStartInfo
@@ -56,13 +56,13 @@ namespace MCP_FTP_Debug_Tool.Suites
 
                         DiagnosticRunner.AssertTrue(!listRaw.Contains("\"description\":null"), "tools/list must NEVER emit \"description\":null");
                         var tools = (JArray)JObject.Parse(listRaw)["result"]?["tools"];
-                        DiagnosticRunner.AssertEqual(11, tools.Count, "All 11 MCP tools must be registered");
+                        DiagnosticRunner.AssertEqual(13, tools.Count, "All 13 MCP tools must be registered");
 
                         var names = new HashSet<string>(tools.Select(t => t.Value<string>("name")));
                         DiagnosticRunner.AssertTrue(names.Contains("ftp_download"), "ftp_download must be present");
                         DiagnosticRunner.AssertTrue(names.Contains("ftp_delete_remote_files"), "ftp_delete_remote_files must be present");
 
-                        return ("11 tools verified with strict non-null JSON Schema properties", null);
+                        return ("13 tools verified with strict non-null JSON Schema properties", null);
                     }
                 });
 
